@@ -1,181 +1,210 @@
 import express from "express";
-import Cart from "../models/cart.js"; // Import the Cart schema
-import Product from "../models/products.js"; // Assuming you have a Product model to calculate prices
-import mongoose from "mongoose";
+import Cart from "../models/cart.js";
+import Product from "../models/products.js";
+import { authenticate, requireSelf } from "../middleware/auth.js";
+import { isId } from "../lib/validate.js";
+import { summarize, unitPrice, DELIVERY_CHARGE } from "../lib/pricing.js";
 
 const router = express.Router();
 
-// Get user's cart
-router.get("/:userId", async (req, res) => {
+// Every cart route acts on the logged-in user's own cart.
+router.use(authenticate);
+
+const sameLine = (item, productId, size) =>
+  item.productId.toString() === String(productId) &&
+  (size === undefined || (item.size || "") === (size || ""));
+
+// Cart document + product details + server-computed totals.
+async function cartResponse(cart, userId) {
+  if (!cart) {
+    return {
+      userId,
+      products: [],
+      items: [],
+      total_amount: 0,
+      delivery_charges: DELIVERY_CHARGE,
+      summary: summarize([]),
+    };
+  }
+  const ids = cart.products.map((p) => p.productId);
+  const products = await Product.find({ _id: { $in: ids } }).lean();
+  const byId = new Map(products.map((p) => [p._id.toString(), p]));
+
+  const items = [];
+  const lines = [];
+  for (const line of cart.products) {
+    const product = byId.get(line.productId.toString());
+    if (!product) continue; // product was deleted from the catalogue
+    lines.push({ product, quantity: line.quantity });
+    items.push({
+      productId: product._id,
+      quantity: line.quantity,
+      size: line.size || "",
+      name: product.name,
+      image: product.image,
+      category: product.category,
+      price: product.price,
+      discount: product.discount || 0,
+      unitPrice: unitPrice(product),
+      stock: product.stock,
+    });
+  }
+  const summary = summarize(lines);
+  return { ...cart.toObject(), items, summary };
+}
+
+async function save(cart) {
+  // Keep the stored total in step with the computed one.
+  const products = await Product.find({
+    _id: { $in: cart.products.map((p) => p.productId) },
+  }).lean();
+  const byId = new Map(products.map((p) => [p._id.toString(), p]));
+  const lines = cart.products
+    .map((l) => ({ product: byId.get(l.productId.toString()), quantity: l.quantity }))
+    .filter((l) => l.product);
+  cart.total_amount = summarize(lines).subtotal;
+  return cart.save();
+}
+
+// Get the user's cart (an empty cart is a normal 200 response)
+router.get("/:userId", requireSelf, async (req, res) => {
   try {
     const { userId } = req.params;
-
-    // Validate if userId is a valid ObjectId
-    if (!mongoose.Types.ObjectId.isValid(userId)) {
-      return res.status(400).json({ message: "Invalid userId format." });
-    }
-
     const cart = await Cart.findOne({ userId });
-    if (!cart) {
-      return res.status(404).json({ message: "Cart not found for the user." });
-    }
-
-    res.status(200).json({ cart });
+    res.status(200).json({ cart: await cartResponse(cart, userId) });
   } catch (error) {
-    res
-      .status(500)
-      .json({ message: "Internal server error", error: error.message });
+    res.status(500).json({ message: "Could not load your cart." });
   }
 });
 
 // Add product to cart
-router.post("/add", async (req, res) => {
+router.post("/add", requireSelf, async (req, res) => {
   try {
-    console.log("Request Body:", req.body);
-    const { userId, productId, quantity, size } = req.body;
+    const { userId, productId } = req.body;
+    const size = req.body.size ? String(req.body.size) : "";
+    const quantity = parseInt(req.body.quantity, 10);
 
-    // Validate request
-    if (!userId || !productId || !quantity || !size) {
-      return res.status(400).json({
-        message: "User ID, Product ID, Quantity, and Size are required.",
-      });
+    if (!isId(productId) || !Number.isInteger(quantity) || quantity < 1) {
+      return res
+        .status(400)
+        .json({ message: "A valid product and quantity are required." });
     }
-
-    // Parse quantity to an integer
-    const parsedQuantity = parseInt(quantity, 10);
-
-    // Fetch product details for price calculation
     const product = await Product.findById(productId);
     if (!product) {
       return res.status(404).json({ message: "Product not found." });
     }
-
-    // Find or create the user's cart
-    let cart = await Cart.findOne({ userId });
-
-    if (!cart) {
-      // Create a new cart if it doesn't exist
-      cart = new Cart({
-        userId,
-        products: [{ productId, quantity: parsedQuantity, size }],
-        total_amount: product.price * parsedQuantity,
-      });
-    } else {
-      // Check if product with the same size exists in the cart
-      const existingProductIndex = cart.products.findIndex(
-        (item) => item.productId.toString() === productId && item.size === size
-      );
-
-      if (existingProductIndex !== -1) {
-        // Update quantity if the product with the same size is already in the cart
-        cart.products[existingProductIndex].quantity += parsedQuantity;
-      } else {
-        // Add new product to the cart
-        cart.products.push({ productId, quantity: parsedQuantity, size });
-      }
-
-      // Recalculate total amount
-      cart.total_amount += product.price * parsedQuantity;
+    const sizes = product.sizes || [];
+    if (sizes.length && !sizes.includes(size)) {
+      return res.status(400).json({ message: "Please choose a size." });
+    }
+    if (!sizes.length && size) {
+      return res.status(400).json({ message: "This product has no sizes." });
     }
 
-    // Save the updated cart
-    const updatedCart = await cart.save();
+    let cart = await Cart.findOne({ userId });
+    if (!cart) cart = new Cart({ userId, products: [] });
 
+    const inCart = cart.products
+      .filter((p) => p.productId.toString() === productId)
+      .reduce((n, p) => n + p.quantity, 0);
+    if (inCart + quantity > product.stock) {
+      const left = Math.max(product.stock - inCart, 0);
+      return res.status(400).json({
+        message:
+          left > 0
+            ? `Only ${left} more can be added (stock limit).`
+            : "You already have all available stock of this item in your cart.",
+      });
+    }
+
+    const existing = cart.products.find((p) => sameLine(p, productId, size));
+    if (existing) existing.quantity += quantity;
+    else cart.products.push({ productId, quantity, size });
+
+    const updatedCart = await save(cart);
     res.status(201).json({
       message: "Product added to cart successfully.",
-      cart: updatedCart,
+      cart: await cartResponse(updatedCart, userId),
     });
   } catch (error) {
-    console.error("Error in /add route:", error.message);
-    res
-      .status(500)
-      .json({ message: "Internal server error", error: error.message });
+    res.status(500).json({ message: "Could not add to cart." });
   }
 });
 
-// Update product quantity in cart
-router.put("/update/:userId/:productId", async (req, res) => {
+// Update quantity of one cart line. Body: { quantity, size? }
+router.put("/update/:userId/:productId", requireSelf, async (req, res) => {
   try {
     const { userId, productId } = req.params;
-    const { quantity } = req.body;
+    const quantity = parseInt(req.body.quantity, 10);
+    const size = req.body.size;
 
-    if (quantity < 1) {
+    if (!Number.isInteger(quantity) || quantity < 1) {
       return res.status(400).json({ message: "Quantity must be at least 1." });
     }
-
     const cart = await Cart.findOne({ userId });
+    if (!cart) return res.status(404).json({ message: "Cart not found." });
 
-    if (!cart) {
-      return res.status(404).json({ message: "Cart not found." });
-    }
-
-    const productIndex = cart.products.findIndex(
-      (item) => item.productId.toString() === productId
-    );
-
-    if (productIndex === -1) {
+    const line = cart.products.find((p) => sameLine(p, productId, size));
+    if (!line) {
       return res.status(404).json({ message: "Product not found in cart." });
     }
-
-    // Fetch product price for recalculation
     const product = await Product.findById(productId);
-    if (!product) {
-      return res.status(404).json({ message: "Product not found." });
+    if (!product) return res.status(404).json({ message: "Product not found." });
+
+    const otherLines = cart.products
+      .filter((p) => p !== line && p.productId.toString() === productId)
+      .reduce((n, p) => n + p.quantity, 0);
+    if (otherLines + quantity > product.stock) {
+      return res
+        .status(400)
+        .json({ message: `Only ${product.stock} in stock.` });
     }
 
-    // Update quantity and recalculate total amount
-    const oldQuantity = cart.products[productIndex].quantity;
-    cart.products[productIndex].quantity = quantity;
-    cart.total_amount += product.price * (quantity - oldQuantity);
-
-    const updatedCart = await cart.save();
-    res
-      .status(200)
-      .json({ message: "Cart updated successfully.", cart: updatedCart });
+    line.quantity = quantity;
+    const updatedCart = await save(cart);
+    res.status(200).json({
+      message: "Cart updated successfully.",
+      cart: await cartResponse(updatedCart, userId),
+    });
   } catch (error) {
-    res
-      .status(500)
-      .json({ message: "Internal server error", error: error.message });
+    res.status(500).json({ message: "Could not update the cart." });
   }
 });
 
-// Remove product from cart
-router.delete("/remove/:userId/:productId", async (req, res) => {
+// Remove one cart line. Optional ?size= to target a single size.
+router.delete("/remove/:userId/:productId", requireSelf, async (req, res) => {
   try {
     const { userId, productId } = req.params;
-
+    const size = req.query.size;
     const cart = await Cart.findOne({ userId });
+    if (!cart) return res.status(404).json({ message: "Cart not found." });
 
-    if (!cart) {
-      return res.status(404).json({ message: "Cart not found." });
-    }
-
-    const productIndex = cart.products.findIndex(
-      (item) => item.productId.toString() === productId
-    );
-
-    if (productIndex === -1) {
+    const index = cart.products.findIndex((p) => sameLine(p, productId, size));
+    if (index === -1) {
       return res.status(404).json({ message: "Product not found in cart." });
     }
-
-    // Fetch product price for recalculation
-    const product = await Product.findById(productId);
-    if (!product) {
-      return res.status(404).json({ message: "Product not found." });
-    }
-
-    // Update total amount and remove product
-    const removedProduct = cart.products.splice(productIndex, 1);
-    cart.total_amount -= product.price * removedProduct[0].quantity;
-
-    const updatedCart = await cart.save();
-    res
-      .status(200)
-      .json({ message: "Product removed from cart.", cart: updatedCart });
+    cart.products.splice(index, 1);
+    const updatedCart = await save(cart);
+    res.status(200).json({
+      message: "Product removed from cart.",
+      cart: await cartResponse(updatedCart, userId),
+    });
   } catch (error) {
-    res
-      .status(500)
-      .json({ message: "Internal server error", error: error.message });
+    res.status(500).json({ message: "Could not remove the item." });
+  }
+});
+
+// Empty the cart
+router.delete("/clear/:userId", requireSelf, async (req, res) => {
+  try {
+    const { userId } = req.params;
+    await Cart.updateOne({ userId }, { products: [], total_amount: 0 });
+    res.status(200).json({
+      message: "Cart cleared.",
+      cart: await cartResponse(null, userId),
+    });
+  } catch (error) {
+    res.status(500).json({ message: "Could not clear the cart." });
   }
 });
 

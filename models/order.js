@@ -16,9 +16,12 @@ const orderSchema = new mongoose.Schema(
         },
         quantity: { type: Number, required: true, min: 1 },
         size: { type: String }, // Optional size field
+        price: { type: Number, min: 0 }, // Unit price charged (after discount)
       },
     ],
     totalAmount: { type: Number, required: true, min: 0 },
+    deliveryCharge: { type: Number, default: 0, min: 0 },
+    discountAmount: { type: Number, default: 0, min: 0 },
     address: { type: String },
     status: {
       type: String,
