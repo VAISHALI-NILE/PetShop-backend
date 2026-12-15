@@ -1,12 +1,14 @@
 import express from "express";
 import cors from "cors";
 import config from "./lib/config.js";
-import { dbReady } from "./dbConnect.js";
+import { dbReady, initDb } from "./lib/db.js";
 import userRoute from "./routes/userRoute.js";
 import productRoute from "./routes/productRoute.js";
 import orderRoute from "./routes/orderRoute.js";
 import cartRoute from "./routes/cartRoute.js";
 import newsletterRoute from "./routes/newsletterRoute.js";
+
+initDb();
 
 const app = express();
 

@@ -1,6 +1,6 @@
 # Little Paws Pet Shop: Backend API
 
-Express + MongoDB (Mongoose) API for the [Pet Shop frontend](https://github.com/VAISHALI-NILE/PetShop).
+Express + PostgreSQL API for the [Pet Shop frontend](https://github.com/VAISHALI-NILE/PetShop).
 Deployed on Render at `https://petshop-backend-4fxk.onrender.com`.
 
 ## Configuration
@@ -9,13 +9,30 @@ All secrets come from environment variables (nothing sensitive is committed).
 
 | Variable | Required | Description |
 | --- | --- | --- |
-| `MONGODB_URI` | yes | MongoDB connection string (e.g. MongoDB Atlas) |
+| `DATABASE_URL` | yes | Postgres connection string, e.g. from [Neon](https://neon.tech) (free) |
 | `JWT_SECRET` | yes | Long random string used to sign login tokens |
 | `JWT_EXPIRES_IN` | no | Token lifetime, default `1d` |
+| `SEED_ON_EMPTY` | no | Default `true`: fill an empty catalogue with the original 20 products on start-up |
 | `PORT` | no | Default `5000` (Render sets this automatically) |
 
 The server refuses to start if a required variable is missing. On Render, add the
 variables under **Environment** before deploying.
+
+On start-up the server creates its tables if they don't exist (`lib/schema.js`) and,
+if the products table is empty, inserts the original catalogue (`seed-data.js`).
+No manual migration or seeding step is needed.
+
+## Free database setup (Neon)
+
+1. Sign up at [neon.tech](https://neon.tech) (free plan, no card needed) and create a project.
+2. On the project dashboard click **Connect** and copy the connection string. It looks like
+   `postgresql://USER:PASSWORD@ep-xxxx.REGION.aws.neon.tech/neondb?sslmode=require`.
+3. On Render, open this service → **Environment**, set `DATABASE_URL` to that string and
+   `JWT_SECRET` to a long random string, remove the old `MONGODB_URI`, and save. Render redeploys.
+4. Open `https://petshop-backend-4fxk.onrender.com/`; it should say `"database":"connected"`.
+
+Neon's free databases sleep when idle and wake on the next request (about a second),
+so no data is lost and nothing needs restarting. Any other Postgres host works too.
 
 ## Running locally
 
@@ -33,19 +50,24 @@ Edit `.env`, then:
 npm run dev
 ```
 
-To fill an empty database with the original 20-product catalogue:
+For a local database you can use Docker:
 
 ```bash
-node --env-file=.env seed.js
+docker run -d --name petshop-pg -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:16
 ```
+
+with `DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres`.
 
 ## Tests
 
+Needs a Postgres server the tests can create a database on (default
+`postgres://postgres@127.0.0.1:5432/postgres`; override with `TEST_DATABASE_URL`):
+
 ```bash
-npm test
+TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres npm test
 ```
 
-Starts the real server against a throwaway in-memory MongoDB, seeds the catalogue
+Creates a throwaway database, starts the real server against it (which seeds the catalogue),
 and exercises products, auth, profile, cart, orders and newsletter (including
 ownership checks, stock limits and server-side totals).
 

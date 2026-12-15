@@ -1,16 +1,11 @@
-// Inserts the original catalogue into an EMPTY products collection.
-// Usage: MONGODB_URI=... JWT_SECRET=... npm run seed
-import mongoose from "mongoose";
-import config from "./lib/config.js";
-import Product from "./models/products.js";
-import { products } from "./seed-data.js";
+// Creates the tables and inserts the original catalogue into an EMPTY
+// products table. The server also does this on start-up, so running this
+// by hand is optional.
+// Usage: DATABASE_URL=... JWT_SECRET=... npm run seed
+import { pool, seedIfEmpty } from "./lib/db.js";
+import { SCHEMA } from "./lib/schema.js";
 
-await mongoose.connect(config.mongoUri);
-const count = await Product.countDocuments();
-if (count > 0) {
-  console.log(`Products collection already has ${count} item(s); nothing inserted.`);
-} else {
-  await Product.insertMany(products);
-  console.log(`Inserted ${products.length} products.`);
-}
-await mongoose.disconnect();
+await pool.query(SCHEMA);
+const n = await seedIfEmpty();
+console.log(n ? `Inserted ${n} products.` : "Products table already has items; nothing inserted.");
+await pool.end();

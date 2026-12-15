@@ -1,15 +1,22 @@
 // End-to-end API tests: starts the real server against a throwaway
-// in-memory MongoDB, seeds the original catalogue and exercises each route.
+// Postgres database (created and dropped per run), seeds the original catalogue and exercises each route.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { MongoMemoryServer } from "mongodb-memory-server";
-import mongoose from "mongoose";
-import { products as seed } from "../seed-data.js";
+import pg from "pg";
+
+// A Postgres server the tests may create databases on.
+const ADMIN_URL =
+  process.env.TEST_DATABASE_URL || "postgres://postgres@127.0.0.1:5432/postgres";
+const DB_NAME = `petshop_test_${process.pid}`;
+const dbUrl = () => {
+  const u = new URL(ADMIN_URL);
+  u.pathname = "/" + DB_NAME;
+  return u.toString();
+};
 
 const PORT = 5099;
 const BASE = `http://127.0.0.1:${PORT}`;
-let mongo;
 let server;
 
 const api = async (method, path, body, token) => {
@@ -24,20 +31,26 @@ const api = async (method, path, body, token) => {
   return { status: res.status, body: await res.json() };
 };
 
-before(async () => {
-  mongo = await MongoMemoryServer.create();
-  const uri = mongo.getUri("petshop");
-  await mongoose.connect(uri);
-  await mongoose.connection.collection("products").insertMany(
-    seed.map((p) => ({ ...p, createdAt: new Date() }))
-  );
-  await mongoose.disconnect();
+const admin = async (sql) => {
+  const c = new pg.Client({ connectionString: ADMIN_URL });
+  await c.connect();
+  try {
+    await c.query(sql);
+  } finally {
+    await c.end();
+  }
+};
 
+before(async () => {
+  await admin(`DROP DATABASE IF EXISTS ${DB_NAME}`);
+  await admin(`CREATE DATABASE ${DB_NAME}`);
+
+  // The server creates the tables and seeds the catalogue on start-up.
   server = spawn(process.execPath, ["index.js"], {
-    env: { ...process.env, PORT: String(PORT), MONGODB_URI: uri, JWT_SECRET: "test-secret" },
+    env: { ...process.env, PORT: String(PORT), DATABASE_URL: dbUrl(), JWT_SECRET: "test-secret" },
     stdio: "pipe",
   });
-  for (let i = 0; i < 50; i++) {
+  for (let i = 0; i < 75; i++) {
     try {
       const r = await fetch(BASE + "/");
       const j = await r.json();
@@ -49,8 +62,12 @@ before(async () => {
 });
 
 after(async () => {
-  server?.kill();
-  await mongo?.stop();
+  if (server) {
+    const exited = new Promise((r) => server.once("exit", r));
+    server.kill();
+    await exited;
+  }
+  await admin(`DROP DATABASE IF EXISTS ${DB_NAME}`);
 });
 
 const state = {};

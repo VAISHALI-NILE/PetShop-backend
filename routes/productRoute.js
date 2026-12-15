@@ -1,5 +1,6 @@
 import express from "express";
-import Product from "../models/products.js";
+import { query } from "../lib/db.js";
+import { toProduct } from "../lib/serialize.js";
 import { isId } from "../lib/validate.js";
 
 const router = express.Router();
@@ -7,8 +8,8 @@ const router = express.Router();
 // All products (public).
 router.get("/get", async (req, res) => {
   try {
-    const products = await Product.find().sort({ createdAt: 1 }).lean();
-    res.status(200).json(products);
+    const { rows } = await query("SELECT * FROM products ORDER BY created_at, id");
+    res.status(200).json(rows.map(toProduct));
   } catch (err) {
     res.status(500).json({ message: "Could not load products." });
   }
@@ -21,11 +22,11 @@ router.get("/:productId", async (req, res) => {
     return res.status(400).json({ message: "Invalid product id." });
   }
   try {
-    const product = await Product.findById(productId).lean();
-    if (!product) {
+    const { rows } = await query("SELECT * FROM products WHERE id = $1", [productId]);
+    if (!rows.length) {
       return res.status(404).json({ message: "Product not found." });
     }
-    res.status(200).json(product);
+    res.status(200).json(toProduct(rows[0]));
   } catch (err) {
     res.status(500).json({ message: "Could not load product." });
   }
